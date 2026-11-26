@@ -37,6 +37,7 @@ exiftzsort は、異なる機種や人から集まった写真・動画を、実
 |                        | - `"local"`：実行環境のローカルタイムゾーン（デフォルト）       |
 |                        | - `Asia/Tokyo` など IANA 名で指定                               |
 | `--log-level`          | 表示するログの最小レベル：`DEBUG` / `INFO` / `WARN` / `ERROR`（デフォルト：`WARN`） |
+| `-n`, `--dry-run`      | 何も作成せず、リンク・コピーされる内容と集計だけを表示 |
 | `--enable-skip-dir`    | 指定ディレクトリ名をスキップする機能を有効化                      |
 | `--skip-dirs`          | スキップ対象のディレクトリ名リスト（`--enable-skip-dir` と併用）  |
 | `-h`, `--help`         | ヘルプ表示                                                       |
@@ -67,7 +68,7 @@ python exiftzsort.py ./media --log-level ERROR
 ### 必要パッケージ
 
 ```bash
-pip install pillow timezonefinder
+pip install pillow timezonefinder tzlocal
 ```
 
 ※ 動画のメタデータ取得には `ffprobe`（`ffmpeg` に含まれる）が必要です。
@@ -75,6 +76,11 @@ pip install pillow timezonefinder
 ---
 
 ## 🚀 使用例
+
+```bash
+# まずドライランで確認（何も作らず、最後に件数を表示）
+python exiftzsort.py ./media --output-dir ./New --dry-run --log-level INFO
+```
 
 ```bash
 # デフォルト設定（カレントディレクトリを処理）

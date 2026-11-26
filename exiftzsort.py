@@ -116,6 +116,13 @@ parser.add_argument(
     default=[],
     help="List of directory names to skip (used only if --enable-skip-dir is set)",
 )
+parser.add_argument(
+    '-n', '--dry-run', action='store_true',
+    help=(
+        "Show what would be done without creating directories, links or copies.\n"
+        "Name collisions and duplicates within the run are simulated."
+    ),
+)
 
 args = parser.parse_args()
 log_level_threshold = LOG_LEVELS[args.log_level]
@@ -129,12 +136,26 @@ if exif_tz_option_raw == 'local':
 skip_dirs = args.skip_dirs if args.enable_skip_dir else []
 
 imgdirbase = args.output_dir.resolve()
+dry_run = args.dry_run
 err_count = 0
+stats = {
+    'linked': 0,            # symlink created (or would be, with --dry-run)
+    'copied': 0,            # file copied (or would be, with --dry-run)
+    'duplicate': 0,         # same content already at the target name
+    'already_linked': 0,    # a symlink in the output tree already points to this source
+    'mtime_fallback': 0,    # no usable metadata timestamp; file mtime used
+    'skipped_dir': 0,
+    'unsupported': 0,
+}
+# Planned outputs during --dry-run: target path -> source file
+planned: dict[Path, Path] = {}
 
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tiff', '.tif'}
-VIDEO_EXTS = {'.mp4', '.mov', '.m4v', '.3gp', '.3g2', '.avi', '.mts', '.mkv', 'flv', 'm2ts', 'mpg', 'vob', 'wmv'}
-RAW_EXTS   = {'.arw', '.mrw', '.cpi', '.thm', '.clpi', 'mpls', '.bdmv', '.spi', '.spd','.bup', '.ifo', '.xml', '.xmz', 'trl', '.mht'}
-EXIF_DATETIME_TAGS = {'DateTimeOriginal', 'DateTime', 'CreateDate'}
+VIDEO_EXTS = {'.mp4', '.mov', '.m4v', '.3gp', '.3g2', '.avi', '.mts', '.mkv', '.flv', '.m2ts', '.mpg', '.vob', '.wmv'}
+RAW_EXTS   = {'.arw', '.mrw', '.cpi', '.thm', '.clpi', '.mpls', '.bdmv', '.spi', '.spd', '.bup', '.ifo', '.xml', '.xmz', '.trl', '.mht'}
+# Order matters: capture time first, then digitized, then last-modified (edit/save) time.
+# (PIL names the EXIF "CreateDate" tag DateTimeDigitized.)
+EXIF_DATETIME_TAGS = ('DateTimeOriginal', 'DateTimeDigitized', 'DateTime')
 
 def log(message: str, level: str = "INFO"):
     level = level.upper()
@@ -177,6 +198,15 @@ def extract_latlon(tags: dict) -> tuple[float, float] | None:
             pass
     return None
 
+def fixed_exif_tz() -> ZoneInfo:
+    """Timezone for 'local' or an explicit IANA name (not used for 'auto')."""
+    if isinstance(exif_tz_option, ZoneInfo):
+        return exif_tz_option
+    try:
+        return ZoneInfo(exif_tz_option)
+    except Exception:
+        return get_last_used_tz()
+
 def get_datetime_from_exif(file: Path) -> datetime | None:
     try:
         with Image.open(file) as img:
@@ -203,16 +233,13 @@ def get_datetime_from_exif(file: Path) -> datetime | None:
                     tz = ZoneInfo('UTC')
 
         else:
-            try:
-                tz = ZoneInfo(exif_tz_option)
-            except Exception:
-                tz = get_last_used_tz()
+            tz = fixed_exif_tz()
 
         for tag in EXIF_DATETIME_TAGS:
             if tag in tag_map:
                 value = tag_map[tag]
                 try:
-                    dt = datetime.strptime(value, '%Y:%m:%d %H:%M:%S')
+                    dt = datetime.strptime(str(value).strip('\x00 '), '%Y:%m:%d %H:%M:%S')
                     return dt.replace(tzinfo=tz)
                 except ValueError:
                     continue
@@ -277,7 +304,18 @@ def get_datetime_from_ffprobe(file: Path) -> datetime | None:
         if not ct:
             return None
 
-        dt_utc = datetime.strptime(ct, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=ZoneInfo('UTC'))
+        dt_utc = None
+        for fmt in ('%Y-%m-%dT%H:%M:%S.%fZ', '%Y-%m-%dT%H:%M:%SZ'):
+            try:
+                dt_utc = datetime.strptime(ct, fmt).replace(tzinfo=ZoneInfo('UTC'))
+                break
+            except ValueError:
+                continue
+        if dt_utc is None:
+            log(f"Unrecognized creation_time '{ct}' in {file}", level="WARN")
+            return None
+        if dt_utc.year < 1971:   # many cameras write 1970/1904 when the clock was unset
+            return None
 
         # Convert location to EXIF format here and use it to determine timezone
         location_str = tags.get('location') or tags.get('location-eng')
@@ -294,9 +332,12 @@ def get_datetime_from_ffprobe(file: Path) -> datetime | None:
             if tz_name:
                 return dt_utc.astimezone(ZoneInfo(tz_name))
 
-        return dt_utc.astimezone(ZoneInfo(tz_name if tz_name else 'UTC'))
-    except Exception:
-        pass
+        # No GPS (or no timezone found): creation_time is UTC, show it in the
+        # configured timezone. (Previously this raised NameError on tz_name and
+        # silently fell back to mtime.)
+        return dt_utc.astimezone(get_last_used_tz() if exif_tz_option == 'auto' else fixed_exif_tz())
+    except Exception as e:
+        log(f"ffprobe failed for {file}: {e}", level="DEBUG")
     return None
 
 def get_md5(file: Path) -> str:
@@ -329,6 +370,7 @@ def process_file(file: Path):
     if ext not in IMAGE_EXTS | VIDEO_EXTS | RAW_EXTS:
         log(f"Unsupported file type skipped: {file}", level="ERROR")
         err_count += 1
+        stats['unsupported'] += 1
         return
 
     dt = None
@@ -340,6 +382,7 @@ def process_file(file: Path):
     if not dt:
         try:
             dt = datetime.fromtimestamp(file.stat().st_mtime, tz=get_last_used_tz())
+            stats['mtime_fallback'] += 1
             log(f"Used mtime fallback for {file}: {dt}", level="INFO")
         except Exception as e:
             err_count += 1
@@ -351,49 +394,95 @@ def process_file(file: Path):
         log(f"Invalid year in timestamp (<1971) for {file}: {dt}", level="ERROR")
         return
 
+    # Re-running over an already processed source must not add a second link
+    # under a different name (e.g. after a change in timestamp selection).
+    if not do_copy and file.resolve() in linked_targets:
+        stats['already_linked'] += 1
+        log(f"Already linked in output tree: {file}", level="DEBUG")
+        return
+
     base_dir = imgdirbase / f"{dt.year}/{dt.year:04d}_{dt.month:02d}"
     out_dir = base_dir / 'raw' if ext in RAW_EXTS else base_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-
 
     basename = f"{dt.year:04d}{dt.month:02d}{dt.day:02d}-{dt.hour:02d}{dt.minute:02d}{dt.second:02d}"
     out_file = out_dir / (basename + ext)
 
     counter = 1
-    while out_file.exists():
-        if files_are_same(file, out_file):
+    while out_file.exists() or out_file in planned:
+        existing = planned.get(out_file, out_file)
+        if files_are_same(file, existing):
+            stats['duplicate'] += 1
+            log(f"Duplicate of {out_file}: {file}", level="DEBUG")
             return
         out_file = out_dir / f"{basename}-{counter:02d}{ext}"
         counter += 1
 
+    action = 'copied' if do_copy else 'linked'
+    if dry_run:
+        planned[out_file] = file
+        if not do_copy:
+            linked_targets.add(file.resolve())
+        stats[action] += 1
+        log(f"Would {'copy' if do_copy else 'link'}: {file} → {out_file}", level="INFO")
+        return
+
     try:
+        out_dir.mkdir(parents=True, exist_ok=True)
         log(f"Copy or symlink: {file} → {out_file}", level="DEBUG")
         if do_copy:
             shutil.copy2(file, out_file)
             # Set timestamps
             ts = time.mktime(dt.timetuple())
             try:
-                os.utime(out_file, (ts, ts), follow_symlinks=do_copy)
+                os.utime(out_file, (ts, ts))
             except Exception as e:
-                log(f"utime failed on {'link' if not do_copy else 'file'}: {out_file} → {e}", level="WARN")
+                log(f"utime failed on file: {out_file} → {e}", level="WARN")
         else:
             try:
                 rel_path = os.path.relpath(file.resolve(), start=out_file.parent.resolve())
                 out_file.symlink_to(rel_path)
-            except OSError:
+                linked_targets.add(file.resolve())
+            except OSError as e:
                 log(f"symlink failed for {out_file}, falling back to copy: {e}", level="WARN")
                 shutil.copy2(file, out_file)
+                action = 'copied'
+        stats[action] += 1
 
     except Exception as e:
         err_count += 1
         log(f"File operation failed: {file} → {out_file}: {e}", level="ERROR")
 
 
+def existing_link_targets(base: Path) -> set[Path]:
+    """Resolved targets of the symlinks already in the output tree."""
+    targets = set()
+    if not base.is_dir():
+        return targets
+    for root, _dirs, files in os.walk(base):
+        for name in files:
+            p = Path(root) / name
+            if p.is_symlink():
+                try:
+                    targets.add(p.resolve(strict=True))
+                except (OSError, RuntimeError):
+                    pass   # broken link: ignore
+    return targets
+
+
+linked_targets: set[Path] = set() if do_copy else existing_link_targets(imgdirbase)
+if dry_run:
+    log("Dry run: nothing will be created", level="WARN")
+
 for path in source_dir.rglob('*'):
     if args.enable_skip_dir and any(skip.lower() in (part.lower() for part in path.parts) for skip in skip_dirs):
-        log(f"Skipped '{path}' because it matches a known directory (e.g. LINE or Facebook) where timestamps may be altered or missing.", level="WARN")
+        if path.is_file():
+            stats['skipped_dir'] += 1
+        log(f"Skipped '{path}' because it matches a known directory (e.g. LINE or Facebook) where timestamps may be altered or missing.", level="DEBUG")
         continue
     if path.is_file():
         process_file(path)
+
+summary = ' '.join(f"{k}={v}" for k, v in stats.items())
+print(f"{'[DRY RUN] ' if dry_run else ''}{summary}")
 
 print(f'Finished with {err_count} error(s)')

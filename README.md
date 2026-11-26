@@ -36,6 +36,7 @@ Whether it's vacation memories, kids growing up, or everyday snapshots, you can 
 |                   | - `"local"`: use your computer's local timezone (default)                           |
 |                   | - `<IANA name>`: specify explicitly (e.g. `"America/New_York"`, `"Asia/Tokyo"`)     |
 | `--log-level`     | Minimum log level to display: `DEBUG` / `INFO` / `WARN` / `ERROR` (default: `WARN`) |
+| `-n`, `--dry-run`   | Show what would be linked/copied without creating anything; prints a summary            |
 | `-h`, `--help`    | Show help                                                                           |
 
 ---
@@ -63,7 +64,7 @@ python exiftzsort.py ./media --log-level ERROR
 ### Dependencies
 
 ```bash
-pip install pillow timezonefinder
+pip install pillow timezonefinder tzlocal
 ```
 
 *Note: **`ffprobe`** (from **`ffmpeg`**) is required for video timestamp extraction.*
@@ -71,6 +72,11 @@ pip install pillow timezonefinder
 ---
 
 ## 🚀 Usage Examples
+
+```bash
+# Preview first: nothing is created, a summary is printed at the end
+python exiftzsort.py ./media --output-dir ./New --dry-run --log-level INFO
+```
 
 ```bash
 # Default (process current directory)
