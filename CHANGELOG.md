@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented here.
 
+## [1.1.1] - 2026-11-26
+### Fixed
+- A broken symlink at the target name was treated as a free name; the symlink then failed and the copy fallback wrote through the broken link to its target. Names occupied by any symlink (even broken) are now skipped, and a failed symlink is an error (no copy fallback). `--copy` creates files with O_EXCL and never overwrites an existing path
+- `--cmp-mode filecmp` used `shallow=True`, so two different files with the same size and mtime were treated as duplicates without reading them; it now compares contents
+
 ## [1.1.0] - 2026-11-26
 ### Added
 - `-n`, `--dry-run`: report what would be linked/copied without creating directories, links or copies; collisions and duplicates within the run are simulated

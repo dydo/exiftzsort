@@ -350,7 +350,9 @@ def get_md5(file: Path) -> str:
 def files_are_same(file1: Path, file2: Path) -> bool:
     result = False
     if cmp_mode == 'filecmp':
-        result = filecmp.cmp(file1, file2, shallow=True)
+        # shallow=False: compare contents. shallow=True treats files with equal
+        # size and mtime as identical without reading them.
+        result = filecmp.cmp(file1, file2, shallow=False)
         log(f"Compared (filecmp): {file1} vs {file2} → {'SAME' if result else 'DIFFERENT'}", level="DEBUG")
     elif cmp_mode == 'hash':
         hash1 = get_md5(file1)
@@ -408,9 +410,12 @@ def process_file(file: Path):
     out_file = out_dir / (basename + ext)
 
     counter = 1
-    while out_file.exists() or out_file in planned:
+    # lexists: a broken symlink also occupies the name. Never write through it.
+    while os.path.lexists(out_file) or out_file in planned:
         existing = planned.get(out_file, out_file)
-        if files_are_same(file, existing):
+        if not existing.exists():
+            log(f"Name occupied by a broken symlink, not compared: {out_file}", level="WARN")
+        elif files_are_same(file, existing):
             stats['duplicate'] += 1
             log(f"Duplicate of {out_file}: {file}", level="DEBUG")
             return
@@ -430,7 +435,11 @@ def process_file(file: Path):
         out_dir.mkdir(parents=True, exist_ok=True)
         log(f"Copy or symlink: {file} → {out_file}", level="DEBUG")
         if do_copy:
-            shutil.copy2(file, out_file)
+            # 'xb' = O_CREAT|O_EXCL: fails if anything (even a broken symlink)
+            # appeared at out_file, so an existing path is never overwritten.
+            with open(file, 'rb') as src, open(out_file, 'xb') as dst:
+                shutil.copyfileobj(src, dst)
+            shutil.copystat(file, out_file)
             # Set timestamps
             ts = time.mktime(dt.timetuple())
             try:
@@ -438,14 +447,11 @@ def process_file(file: Path):
             except Exception as e:
                 log(f"utime failed on file: {out_file} → {e}", level="WARN")
         else:
-            try:
-                rel_path = os.path.relpath(file.resolve(), start=out_file.parent.resolve())
-                out_file.symlink_to(rel_path)
-                linked_targets.add(file.resolve())
-            except OSError as e:
-                log(f"symlink failed for {out_file}, falling back to copy: {e}", level="WARN")
-                shutil.copy2(file, out_file)
-                action = 'copied'
+            # No copy fallback: a failed symlink is an error (a copy could write
+            # through whatever occupies out_file).
+            rel_path = os.path.relpath(file.resolve(), start=out_file.parent.resolve())
+            out_file.symlink_to(rel_path)
+            linked_targets.add(file.resolve())
         stats[action] += 1
 
     except Exception as e:
